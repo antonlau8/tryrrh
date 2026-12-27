@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<meta name="theme-color" content="#101827">
+<title>Voice Trigger</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:#101827;color:#f4f7fb;font:16px system-ui,Arial,sans-serif;padding:20px}
+main{max-width:620px;margin:auto}
+h1{font-size:28px;margin:8px 0}
+p{color:#b8c4d6;line-height:1.45}
+.panel{background:#1b293d;border:1px solid #30435d;border-radius:18px;padding:16px;margin:14px 0}
+.status{font-size:18px;font-weight:700;margin:8px 0}
+.dot{display:inline-block;width:10px;height:10px;border-radius:50%;background:#77849a;margin-right:8px}
+.dot.on{background:#32d583;box-shadow:0 0 12px #32d583}
+button,select{width:100%;padding:14px;border:0;border-radius:12px;font-size:16px;font-weight:700;margin:6px 0}
+button{background:#2f80ed;color:white}
+button.secondary{background:#34445c}
+button.stop{background:#d94848}
+button:disabled{opacity:.45}
+label{display:block;margin:12px 0 5px;color:#d4deeb}
+input{width:100%;padding:12px;border-radius:10px;border:1px solid #53657e;background:#101827;color:white}
+video{width:100%;background:#05080d;border-radius:14px;max-height:55vh;object-fit:contain}
+.small{font-size:13px;color:#9eacc0}
+#log{white-space:pre-wrap;max-height:140px;overflow:auto;font-size:13px;color:#b8c4d6}
+</style>
+</head>
+<body>
+<main>
+  <h1>🎙️ Voice Trigger</h1>
+  <p>Скажи «Прикольно» — приложение попробует включить заднюю камеру и начать запись. Скажи «Стоп» — запись завершится.</p>
+
+  <section class="panel">
+    <div class="status"><span id="dot" class="dot"></span><span id="status">Ожидание запуска</span></div>
+    <button id="arm">Включить голосовое распознавание</button>
+    <button id="disarm" class="secondary" disabled>Выключить распознавание</button>
+    <button id="stop" class="stop" disabled>Остановить запись вручную</button>
+    <p class="small">Ключевые слова: «Прикольно» и «Стоп». Держите страницу открытой и не блокируйте экран во время работы.</p>
+  </section>
+
+  <section class="panel">
+    <label for="segment">Длина одного видеофайла</label>
+    <select id="segment">
+      <option value="300000">5 минут</option>
+      <option value="600000" selected>10 минут</option>
+      <option value="900000">15 минут</option>
+    </select>
+    <label for="quality">Качество записи</label>
+    <select id="quality">
+      <option value="high" selected>Высокое (если поддерживается)</option>
+      <option value="normal">Обычное</option>
+    </select>
+  </section>
+
+  <section class="panel">
+    <video id="preview" autoplay muted playsinline></video>
+    <p id="recordInfo" class="small">Камера выключена. Предпросмотр появится после запуска.</p>
+  </section>
+
+  <section class="panel">
+    <b>Журнал</b>
+    <div id="log">Приложение готово.</div>
+  </section>
+
+  <p class="small">Важно: браузер или WebView должны поддерживать MediaRecorder, getUserMedia и Web Speech API. Встроенные HTML→APK-конвертеры не всегда поддерживают голосовое распознавание. Для доступа к камере и микрофону APK должен запрашивать соответствующие разрешения.</p>
+</main>
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const status = $('status'), dot = $('dot'), logBox = $('log');
+  const preview = $('preview'), recordInfo = $('recordInfo');
+  const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  let recognition = null, listening = false, recording = false;
+  let stream = null, recorder = null, chunks = [], segmentTimer = null;
+  let restarting = false, manualStop = false, part = 0;
+
+  function sayStatus(text, active=false) {
+    status.textContent = text;
+    dot.classList.toggle('on', active);
+  }
+  function log(text) {
+    const t = new Date().toLocaleTimeString();
+    logBox.textContent = `[${t}] ${text}\n` + logBox.textContent;
+  }
+  function setButtons() {
+    $('arm').disabled = listening;
+    $('disarm').disabled = !listening;
+    $('stop').disabled = !recording;
+  }
+  function chooseMime() {
+    const types = ['video/webm;codecs=vp9,opus','video/webm;codecs=vp8,opus','video/webm'];
+    return types.find(t => window.MediaRecorder && MediaRecorder.isTypeSupported(t)) || '';
+  }
+  async function startCamera() {
+    if (recording) return;
+    if (!navigator.mediaDevices?.getUserMedia) {
+      throw new Error('Браузер/WebView не предоставляет доступ к камере. Откройте приложение через HTTPS в Chrome или используйте APK-конвертер с поддержкой камеры.');
+    }
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: true,
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } }
+    });
+    preview.srcObject = stream;
+    await preview.play().catch(()=>{});
+    recording = true; manualStop = false; part = 0;
+    recordInfo.textContent = 'Идёт запись. Файлы сохраняются по сегментам.';
+    startSegment();
+    setButtons();
+    sayStatus('Идёт видеозапись', true);
+    log('Камера включена, запись началась.');
+  }
+  function startSegment() {
+    if (!recording || !stream) return;
+    chunks = [];
+    const mimeType = chooseMime();
+    const bitrate = $('quality').value === 'high' ? 5000000 : 2500000;
+    try {
+      recorder = new MediaRecorder(stream, mimeType ? {mimeType, videoBitsPerSecond:bitrate} : {videoBitsPerSecond:bitrate});
+    } catch(e) {
+      throw new Error('Не удалось создать видеозапись: ' + e.message);
+    }
+    recorder.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
+    recorder.onstop = () => {
+      if (chunks.length) savePart(new Blob(chunks, {type: recorder.mimeType || 'video/webm'}));
+      if (recording && !manualStop) startSegment();
+    };
+    recorder.start(1000);
+    part++;
+    log(`Начат видеофайл №${part}.`);
+    clearTimeout(segmentTimer);
+    segmentTimer = setTimeout(() => {
+      if (recorder?.state === 'recording') recorder.stop();
+    }, Number($('segment').value));
+  }
+  function savePart(blob) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `VoiceTrigger_${new Date().toISOString().replace(/[:.]/g,'-')}_part${part}.webm`;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    log(`Подготовлен файл ${part}: ${(blob.size/1024/1024).toFixed(1)} МБ. Проверьте папку «Загрузки».`);
+  }
+  function stopRecording() {
+    if (!recording) return;
+    manualStop = true;
+    recording = false;
+    clearTimeout(segmentTimer);
+    if (recorder && recorder.state !== 'inactive') recorder.stop();
+    if (stream) stream.getTracks().forEach(t => t.stop());
+    stream = null; preview.srcObject = null;
+    recordInfo.textContent = 'Запись остановлена.';
+    sayStatus(listening ? 'Ожидание команды «Прикольно»' : 'Остановлено', listening);
+    setButtons();
+    log('Запись остановлена.');
+  }
+  function processSpeech(text) {
+    const normalized = text.toLowerCase().replace(/ё/g,'е');
+    log('Распознано: ' + text);
+    if (normalized.includes('прикольно') && !recording) {
+      startCamera().catch(e => { log(e.message); sayStatus('Ошибка камеры'); });
+    } else if (normalized.includes('стоп') && recording) {
+      stopRecording();
+    }
+  }
+  function startRecognition() {
+    if (!SpeechRecognition) {
+      sayStatus('Голосовое распознавание недоступно');
+      log('В этом браузере нет Web Speech API. Попробуйте Chrome; в APK WebView функция может отсутствовать.');
+      return;
+    }
+    recognition = new SpeechRecognition();
+    recognition.lang = 'ru-RU';
+    recognition.continuous = true;
+    recognition.interimResults = false;
+    recognition.onresult = event => {
+      for (let i=event.resultIndex; i<event.results.length; i++) {
+        if (event.results[i].isFinal) processSpeech(event.results[i][0].transcript);
+      }
+    };
+    recognition.onerror = event => log('Ошибка распознавания: ' + event.error);
+    recognition.onend = () => {
+      if (listening && !restarting) {
+        restarting = true;
+        setTimeout(() => {
+          restarting = false;
+          if (listening) { try { recognition.start(); } catch(e) {} }
+        }, 700);
+      }
+    };
+    listening = true;
+    try { recognition.start(); }
+    catch(e) { listening = false; log('Не удалось запустить микрофон: ' + e.message); }
+    setButtons();
+    if (listening) { sayStatus('Слушаю команду «Прикольно»', true); log('Голосовое распознавание включено.'); }
+  }
+  function stopRecognition() {
+    listening = false;
+    if (recognition) { try { recognition.onend = null; recognition.stop(); } catch(e) {} }
+    recognition = null;
+    if (recording) stopRecording();
+    sayStatus('Распознавание выключено');
+    setButtons();
+    log('Голосовое распознавание выключено.');
+  }
+  $('arm').addEventListener('click', startRecognition);
+  $('disarm').addEventListener('click', stopRecognition);
+  $('stop').addEventListener('click', stopRecording);
+  window.addEventListener('beforeunload', () => {
+    listening = false; clearTimeout(segmentTimer);
+    if (stream) stream.getTracks().forEach(t=>t.stop());
+  });
+})();
+</script>
+</body>
+</html>
